@@ -1,0 +1,14 @@
+# Python / Virtual Env
+privshare/backend/.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend
+privshare/frontend/node_modules/
+privshare/frontend/dist/
+
+# Environment & Local Data
+.env
+*.log
