@@ -89,3 +89,48 @@ def evaluate_kl_metrics(
         "suppression_rate": suppression_rate,
         "equivalence_classes": equivalence_classes,
     }
+
+
+def evaluate_dp_diagnosis_histogram(
+    records: list[dict[str, Any]],
+    sensitive_column: str,
+    epsilon: float = 1.0,
+) -> dict[str, Any]:
+    """Compute a DP-noised diagnosis count summary using IBM diffprivlib."""
+    if not records:
+        raise ValueError("Dataset is empty.")
+
+    try:
+        from diffprivlib import tools as dp_tools
+    except ImportError as exc:
+        raise RuntimeError(
+            "IBM diffprivlib is not installed. Run: pip install diffprivlib"
+        ) from exc
+
+    df = pd.DataFrame(records)
+    if sensitive_column not in df.columns:
+        raise ValueError(f"Missing sensitive column: {sensitive_column}")
+
+    series = df[sensitive_column].dropna().astype(str)
+    categories = sorted(series.unique().tolist())
+    if not categories:
+        return {"epsilon": epsilon, "counts": {}}
+
+    codes = [categories.index(v) for v in series]
+    hist, edges = dp_tools.histogram(
+        codes,
+        bins=len(categories),
+        range=(0, len(categories)),
+        epsilon=epsilon,
+    )
+
+    noisy_counts = {
+        categories[i]: max(0, int(round(float(hist[i]))))
+        for i in range(len(categories))
+    }
+    return {
+        "library": "IBM diffprivlib",
+        "epsilon": epsilon,
+        "bins_edges": [float(x) for x in edges],
+        "noisy_counts": noisy_counts,
+    }

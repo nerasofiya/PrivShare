@@ -13,11 +13,15 @@ from pydantic import BaseModel, Field
 
 from app.routers.auth import require_role
 from app.routers.upload import IN_MEMORY_DATASETS
+from app.services.dp_metrics import dp_diagnosis_counts_laplace
 
 router = APIRouter(prefix="/wizard", tags=["wizard"])
 
 PurposeKey = Literal["university_research", "public_report", "internal_audit"]
 WizardAuthDep = Depends(require_role("DATA_CUSTODIAN", "SYSTEM_ADMINISTRATOR"))
+
+ALLOWED_DIAGNOSES = ["F32", "F33", "F41", "OTHER"]
+DP_SENSITIVE_COLUMN = "diagnosis_code"
 
 
 class PresetRequest(BaseModel):
@@ -51,6 +55,7 @@ class ExportRequest(BaseModel):
     l_passed: bool
     risk_score_pct: float
     traffic_light: Literal["GREEN", "YELLOW", "RED"]
+    epsilon: float = Field(default=1.0, gt=0.0)
 
 
 PRESET_BASE: dict[PurposeKey, dict[str, Any]] = {
@@ -223,6 +228,7 @@ def preview_and_linkage(payload: PreviewRequest, _user: dict = WizardAuthDep) ->
         },
     }
 
+
 @router.post("/export-package")
 def export_package(payload: ExportRequest, current_user: dict = WizardAuthDep) -> Response:
     if payload.traffic_light == "RED":
@@ -232,13 +238,20 @@ def export_package(payload: ExportRequest, current_user: dict = WizardAuthDep) -
         )
 
     df = _records_to_df(payload.dataset_label)
-
-
-    df = _records_to_df(payload.dataset_label)
     csv_bytes = df.to_csv(index=False).encode("utf-8")
     csv_sha256 = hashlib.sha256(csv_bytes).hexdigest()
     exported_at = datetime.now(timezone.utc).isoformat()
     exported_by = current_user["username"]
+
+    dp_summary: dict[str, Any] | None = None
+    if DP_SENSITIVE_COLUMN in df.columns:
+        dp_summary = dp_diagnosis_counts_laplace(
+            records=df.to_dict(orient="records"),
+            sensitive_column=DP_SENSITIVE_COLUMN,
+            allowed_categories=ALLOWED_DIAGNOSES,
+            epsilon=float(payload.epsilon),
+            sensitivity=1.0,
+        )
 
     receipt = {
         "receipt_id": f"PS-{csv_sha256[:12].upper()}",
@@ -253,21 +266,26 @@ def export_package(payload: ExportRequest, current_user: dict = WizardAuthDep) -
         "risk_score_pct": payload.risk_score_pct,
         "traffic_light": payload.traffic_light,
         "storage_mode": "in_memory_only",
+        "dp_summary": dp_summary,
     }
 
-    pdf_bytes = _build_simple_pdf(
-        [
-            "PrivShare - 1-Page Compliance Safety Summary",
-            f"Receipt ID: {receipt['receipt_id']}",
-            f"Dataset: {payload.dataset_label}",
-            f"Recipient Purpose: {payload.purpose}",
-            f"Exported By: {exported_by} ({current_user['role']})",
-            f"Timestamp (UTC): {exported_at}",
-            f"Traffic-Light Status: {payload.traffic_light} ({payload.risk_score_pct}% risk)",
-            f"Checks Passed: k-anonymity={payload.k_passed}, l-diversity={payload.l_passed}",
-            f"SHA-256 Digest: {csv_sha256}",
-        ]
-    )
+    pdf_lines = [
+        "PrivShare - 1-Page Compliance Safety Summary",
+        f"Receipt ID: {receipt['receipt_id']}",
+        f"Dataset: {payload.dataset_label}",
+        f"Recipient Purpose: {payload.purpose}",
+        f"Exported By: {exported_by} ({current_user['role']})",
+        f"Timestamp (UTC): {exported_at}",
+        f"Traffic-Light Status: {payload.traffic_light} ({payload.risk_score_pct}% risk)",
+        f"Checks Passed: k-anonymity={payload.k_passed}, l-diversity={payload.l_passed}",
+        f"SHA-256 Digest: {csv_sha256}",
+    ]
+    if dp_summary is not None:
+        pdf_lines.append(
+            f"DP Summary ({dp_summary['engine']}, eps={dp_summary['epsilon']}): {dp_summary['counts']}"
+        )
+
+    pdf_bytes = _build_simple_pdf(pdf_lines)
 
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
