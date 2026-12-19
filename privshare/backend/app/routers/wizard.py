@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+import mysql.connector
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -46,6 +48,8 @@ class PreviewRequest(BaseModel):
     masked_dataset_label: str
     quasi_identifiers: list[str] = Field(default_factory=lambda: ["age", "postcode"])
     limit: int = Field(default=10, ge=1, le=50)
+    age_band_size: int | None = Field(default=10, ge=1, le=50)
+    postcode_prefix_len: int | None = Field(default=2, ge=1, le=10)
 
 
 class ExportRequest(BaseModel):
@@ -183,6 +187,42 @@ def _build_simple_pdf(lines: list[str]) -> bytes:
     return buf.getvalue()
 
 
+def _record_audit_log(
+    dataset_label: str,
+    recipient: str,
+    k_value: int,
+    sha256_hash: str,
+) -> None:
+    host = os.getenv("MYSQL_HOST", "127.0.0.1")
+    port = int(os.getenv("MYSQL_PORT", "3306"))
+    user = os.getenv("MYSQL_USER", "root")
+    password = os.getenv("MYSQL_PASSWORD", "")
+    database = os.getenv("MYSQL_DATABASE", "privshare")
+    try:
+        conn = mysql.connector.connect(
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            database=database,
+            connection_timeout=3,
+        )
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO audit_logs (dataset_id, recipient, k_value, sha256_hash)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (dataset_label, recipient, k_value, sha256_hash),
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception:
+        # Keep export non-blocking if DB is offline during quick local demos
+        pass
+
+
 @router.post("/presets", response_model=PresetResponse)
 def resolve_preset(payload: PresetRequest, _user: dict = WizardAuthDep) -> PresetResponse:
     base = PRESET_BASE[payload.purpose]
@@ -218,8 +258,8 @@ def preview_and_linkage(payload: PreviewRequest, _user: dict = WizardAuthDep) ->
         "after_linkage": _linkage_stats(
             masked_df,
             payload.quasi_identifiers,
-            age_band_size=10,
-            postcode_prefix_len=2,
+            age_band_size=payload.age_band_size,
+            postcode_prefix_len=payload.postcode_prefix_len,
         ),
         "preview": {
             "row_limit": payload.limit,
@@ -292,6 +332,13 @@ def export_package(payload: ExportRequest, current_user: dict = WizardAuthDep) -
         zf.writestr(f"{payload.dataset_label}_anonymized.csv", csv_bytes)
         zf.writestr("compliance_summary.pdf", pdf_bytes)
         zf.writestr("receipt.json", json.dumps(receipt, indent=2))
+
+    _record_audit_log(
+        dataset_label=payload.dataset_label,
+        recipient=f"{payload.purpose}:{exported_by}",
+        k_value=1 if payload.k_passed else 0,
+        sha256_hash=csv_sha256,
+    )
 
     return Response(
         content=zip_buf.getvalue(),

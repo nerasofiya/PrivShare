@@ -1,85 +1,86 @@
+from __future__ import annotations
+
 import os
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from typing import Any
+
 import numpy as np
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
 
-app = FastAPI(title="PrivShare diffprivlib Sidecar")
+try:
+    from diffprivlib.mechanisms import Laplace as DiffprivLaplace
+
+    DIFFPRIVLIB_AVAILABLE = True
+except Exception:
+    DiffprivLaplace = None
+    DIFFPRIVLIB_AVAILABLE = False
+
+app = FastAPI(title="PrivShare IBM diffprivlib Sidecar", version="0.1.0")
 
 
-class SidecarDPRequest(BaseModel):
-    values: list[float] = Field(..., min_length=1)
-    lower_bound: float
-    upper_bound: float
-    epsilon_mean: float = Field(..., gt=0)
-    epsilon_hist: float = Field(..., gt=0)
-    bins: int = Field(5, ge=1, le=100)
+class HistogramRequest(BaseModel):
+    exact_counts: dict[str, int] = Field(default_factory=dict)
+    allowed_categories: list[str] = Field(
+        default_factory=lambda: ["F32", "F33", "F41", "OTHER"]
+    )
+    epsilon: float = Field(default=1.0, gt=0.0)
+    sensitivity: float = Field(default=1.0, gt=0.0)
+    seed: int | None = None
 
 
 @app.get("/health")
-def health() -> dict[str, object]:
-    try:
-        import diffprivlib  # type: ignore  # noqa: F401
-        available = True
-    except ImportError:
-        available = False
-    return {"status": "ok", "diffprivlib_available": available}
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "engine": "ibm_diffprivlib" if DIFFPRIVLIB_AVAILABLE else "unavailable",
+        "diffprivlib_available": DIFFPRIVLIB_AVAILABLE,
+    }
 
 
-@app.post("/dp-summary")
-def dp_summary(req: SidecarDPRequest) -> dict[str, object]:
-    if req.lower_bound >= req.upper_bound:
-        raise HTTPException(status_code=400, detail="lower_bound must be less than upper_bound")
+@app.post("/dp/histogram")
+def dp_histogram(payload: HistogramRequest) -> dict[str, Any]:
+    categories = payload.allowed_categories or list(payload.exact_counts.keys()) or [
+        "F32",
+        "F33",
+        "F41",
+        "OTHER",
+    ]
+    exact = {cat: int(payload.exact_counts.get(cat, 0)) for cat in categories}
 
-    values = np.asarray(req.values, dtype=float)
+    if not DIFFPRIVLIB_AVAILABLE or DiffprivLaplace is None:
+        return {
+            "status": "unavailable",
+            "engine": "sidecar_unavailable",
+            "epsilon": float(payload.epsilon),
+            "sensitivity": float(payload.sensitivity),
+            "counts": exact,
+        }
 
-    try:
-        from diffprivlib import tools as dp_tools  # type: ignore
+    rng = np.random.default_rng(payload.seed) if payload.seed is not None else None
+    noisy_counts: dict[str, int] = {}
 
-        dp_mean_val = float(
-            dp_tools.mean(
-                values,
-                epsilon=req.epsilon_mean,
-                bounds=(req.lower_bound, req.upper_bound),
-            )
+    for cat, count in exact.items():
+        mech = DiffprivLaplace(
+            epsilon=float(payload.epsilon),
+            sensitivity=float(payload.sensitivity),
         )
-        counts, bin_edges = dp_tools.histogram(
-            values,
-            epsilon=req.epsilon_hist,
-            bins=req.bins,
-            range=(req.lower_bound, req.upper_bound),
-        )
-        engine = "diffprivlib_sidecar"
-    except ImportError:
-        # Keeps the sidecar runnable in a fallback/test venv until diffprivlib is installed
-        rng = np.random.default_rng()
-        clipped = np.clip(values, req.lower_bound, req.upper_bound)
-        n = max(len(clipped), 1)
-        sensitivity = (req.upper_bound - req.lower_bound) / n
-        dp_mean_val = float(
-            np.clip(
-                np.mean(clipped) + rng.laplace(0.0, sensitivity / req.epsilon_mean),
-                req.lower_bound,
-                req.upper_bound,
-            )
-        )
-        counts, bin_edges = np.histogram(
-            clipped,
-            bins=req.bins,
-            range=(req.lower_bound, req.upper_bound),
-        )
-        counts = np.maximum(0.0, counts.astype(float) + rng.laplace(0.0, 1.0 / req.epsilon_hist, size=len(counts)))
-        engine = "sidecar_laplace_fallback"
+        if rng is not None:
+            # Deterministic seeding if requested for repeatable tests
+            mech.random_state = int(rng.integers(0, 2**31 - 1))
+        noised = mech.randomise(float(count))
+        noisy_counts[cat] = max(0, int(round(float(noised))))
 
     return {
-        "dp_mean": dp_mean_val,
-        "counts": np.asarray(counts, dtype=float).tolist(),
-        "bin_edges": np.asarray(bin_edges, dtype=float).tolist(),
-        "dp_engine": engine,
+        "engine": "ibm_diffprivlib",
+        "mechanism": "laplace_histogram",
+        "epsilon": float(payload.epsilon),
+        "sensitivity": float(payload.sensitivity),
+        "counts": noisy_counts,
     }
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    port = int(os.getenv("SIDECAR_PORT", "8001"))
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    port = int(os.getenv("DP_SIDECAR_PORT", "8001"))
+    uvicorn.run("diffprivlib_sidecar:app", host="127.0.0.1", port=port, reload=False)

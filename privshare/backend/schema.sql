@@ -1,0 +1,33 @@
+﻿CREATE TABLE IF NOT EXISTS users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    role ENUM('custodian', 'admin') NOT NULL DEFAULT 'custodian',
+    password_hash VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS privacy_policies (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(120) NOT NULL,
+    k_threshold INT NOT NULL DEFAULT 5,
+    l_threshold INT NOT NULL DEFAULT 2,
+    epsilon DECIMAL(6,3) NOT NULL DEFAULT 1.000,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    dataset_id VARCHAR(120) NOT NULL,
+    recipient VARCHAR(255),
+    k_value INT,
+    sha256_hash CHAR(64) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS mock_leaked_registry (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    age_band VARCHAR(32),
+    postcode_prefix VARCHAR(16),
+    gender VARCHAR(32),
+    record_hash CHAR(64) NOT NULL
+);

@@ -28,7 +28,11 @@ def _call_ibm_diffprivlib_service(
             if resp.status != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("counts"), dict):
+            if (
+                isinstance(data, dict)
+                and data.get("engine") == "ibm_diffprivlib"
+                and isinstance(data.get("counts"), dict)
+            ):
                 return data
     except (error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
         return None
@@ -112,7 +116,7 @@ def dp_diagnosis_counts_laplace(
         "scope": "aggregate_summary_only",
         "records_evaluated": int(len(series)),
         "fallback_reason": (
-            "ibm_dp_service_unreachable"
+            "ibm_dp_service_unreachable_or_unavailable"
             if service_url
             else "sklearn_incompatible_with_diffprivlib"
         ),

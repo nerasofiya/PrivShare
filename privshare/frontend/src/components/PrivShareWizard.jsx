@@ -65,6 +65,7 @@ export default function PrivShareWizard() {
   // Step 4 & 5: Risk metrics & export
   const [klResult, setKlResult] = useState(null);
   const [receiptSha, setReceiptSha] = useState("");
+  const [exportMeta, setExportMeta] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -155,8 +156,11 @@ export default function PrivShareWizard() {
       );
       setMaskResult(masked);
 
+      const ageBandSize = preset?.age_band_size ?? 10;
+      const postcodePrefixLen = preset?.postcode_prefix_len ?? 2;
       const maskedLabel =
         masked.masked_dataset_label || `${datasetLabel}_masked`;
+
       const preview = await apiJson("/wizard/preview-and-linkage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -165,6 +169,8 @@ export default function PrivShareWizard() {
           masked_dataset_label: maskedLabel,
           quasi_identifiers: ["age", "postcode"],
           limit: 10,
+          age_band_size: ageBandSize,
+          postcode_prefix_len: postcodePrefixLen,
         }),
       });
       setPreviewData(preview);
@@ -179,8 +185,8 @@ export default function PrivShareWizard() {
             sensitive_column: "diagnosis_code",
             k_threshold: preset?.k_threshold ?? 5,
             l_threshold: preset?.l_threshold ?? 2,
-            age_band_size: 10,
-            postcode_prefix_len: 2,
+            age_band_size: ageBandSize,
+            postcode_prefix_len: postcodePrefixLen,
           }),
         },
       );
@@ -210,6 +216,7 @@ export default function PrivShareWizard() {
           l_passed: Boolean(klResult?.passes_l_diversity),
           risk_score_pct: trafficLight.riskPct,
           traffic_light: trafficLight.status,
+          epsilon: preset?.epsilon ?? 1.0,
         }),
       });
       if (!res.ok) {
@@ -217,6 +224,11 @@ export default function PrivShareWizard() {
       }
       const sha = res.headers.get("X-PrivShare-Receipt-SHA256") || "";
       setReceiptSha(sha);
+      setExportMeta({
+        filename: `${maskedLabel}_package.zip`,
+        epsilon: preset?.epsilon ?? 1.0,
+        purpose,
+      });
 
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -418,6 +430,13 @@ export default function PrivShareWizard() {
           >
             <strong>Status: {trafficLight.status}</strong> —{" "}
             {trafficLight.label} ({trafficLight.riskPct}% linkage risk)
+            {preset && (
+              <div style={{ fontSize: 13, marginTop: 4, color: "#475569" }}>
+                Active policy: k≥{preset.k_threshold}, l≥{preset.l_threshold},
+                ε={preset.epsilon}, age band={preset.age_band_size}, postcode
+                prefix={preset.postcode_prefix_len}
+              </div>
+            )}
           </div>
 
           <h4>Before vs. After Preview (First {beforeRows.length} Rows)</h4>
@@ -461,7 +480,11 @@ export default function PrivShareWizard() {
                 borderRadius: 6,
               }}
             >
-              Package exported for <strong>{maskedLabel}</strong>.
+              Package exported for <strong>{maskedLabel}</strong>
+              {exportMeta
+                ? ` (ε=${exportMeta.epsilon}, ${exportMeta.purpose})`
+                : ""}
+              .
             </div>
           )}
 
