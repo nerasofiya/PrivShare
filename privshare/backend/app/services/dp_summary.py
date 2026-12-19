@@ -1,6 +1,52 @@
+import json
+import os
 from typing import Any
+import urllib.error
+import urllib.request
 import numpy as np
 import pandas as pd
+
+
+def _call_diffprivlib_sidecar(
+    service_url: str,
+    values: np.ndarray,
+    low: float,
+    high: float,
+    eps_mean: float,
+    eps_hist: float,
+    bins: int,
+    timeout_sec: float = 1.5,
+) -> tuple[float, np.ndarray, np.ndarray, str] | None:
+    payload = json.dumps(
+        {
+            "values": values.tolist(),
+            "lower_bound": low,
+            "upper_bound": high,
+            "epsilon_mean": eps_mean,
+            "epsilon_hist": eps_hist,
+            "bins": bins,
+        }
+    ).encode("utf-8")
+
+    request = urllib.request.Request(
+        f"{service_url.rstrip('/')}/dp-summary",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        return (
+            float(data["dp_mean"]),
+            np.asarray(data["counts"], dtype=float),
+            np.asarray(data["bin_edges"], dtype=float),
+            str(data.get("dp_engine", "diffprivlib_sidecar")),
+        )
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _dp_mean_and_hist(
@@ -11,6 +57,20 @@ def _dp_mean_and_hist(
     eps_hist: float,
     bins: int,
 ) -> tuple[float, np.ndarray, np.ndarray, str]:
+    sidecar_url = os.getenv("IBM_DP_SERVICE_URL", "").strip()
+    if sidecar_url:
+        sidecar_result = _call_diffprivlib_sidecar(
+            service_url=sidecar_url,
+            values=values,
+            low=low,
+            high=high,
+            eps_mean=eps_mean,
+            eps_hist=eps_hist,
+            bins=bins,
+        )
+        if sidecar_result is not None:
+            return sidecar_result
+
     try:
         from diffprivlib import tools as dp_tools  # type: ignore
 
@@ -21,7 +81,12 @@ def _dp_mean_and_hist(
             bins=bins,
             range=(low, high),
         )
-        return dp_mean_val, np.asarray(counts, dtype=float), np.asarray(bin_edges, dtype=float), "diffprivlib"
+        return (
+            dp_mean_val,
+            np.asarray(counts, dtype=float),
+            np.asarray(bin_edges, dtype=float),
+            "diffprivlib",
+        )
     except ImportError:
         rng = np.random.default_rng()
         clipped = np.clip(values, low, high)
@@ -34,8 +99,15 @@ def _dp_mean_and_hist(
 
         raw_counts, bin_edges = np.histogram(clipped, bins=bins, range=(low, high))
         # Histogram query sensitivity is 1 per bin (or 2 with parallel composition; use 1/eps_hist for demo)
-        noisy_counts = raw_counts.astype(float) + rng.laplace(0.0, 1.0 / eps_hist, size=len(raw_counts))
-        return dp_mean_val, noisy_counts, np.asarray(bin_edges, dtype=float), "laplace_fallback_sklearn_compat"
+        noisy_counts = raw_counts.astype(float) + rng.laplace(
+            0.0, 1.0 / eps_hist, size=len(raw_counts)
+        )
+        return (
+            dp_mean_val,
+            noisy_counts,
+            np.asarray(bin_edges, dtype=float),
+            "laplace_fallback_sklearn_compat",
+        )
 
 
 def compute_dp_summary(
