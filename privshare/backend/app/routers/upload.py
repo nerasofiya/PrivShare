@@ -206,7 +206,7 @@ def kl_metrics(
         low = (ages // payload.age_band_size) * payload.age_band_size
         high = low + payload.age_band_size - 1
         work["age"] = [
-            f"{int(a)}-{int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
+            f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
             for a, b in zip(low, high)
         ]
     if "postcode" in qis:

@@ -55,13 +55,12 @@ class ExportRequest(BaseModel):
     dataset_label: str
     purpose: PurposeKey = "university_research"
     recipient_name: str = "External Recipient"
+    quasi_identifiers: list[str] = Field(default_factory=lambda: ["age", "postcode"])
+    sensitive_column: str = DP_SENSITIVE_COLUMN
     k_value: int = Field(default=5, ge=1)
     l_value: int = Field(default=2, ge=1)
-    k_passed: bool
-    l_passed: bool
-    risk_score_pct: float
-    linkage_match_rate: float = 0.0
-    traffic_light: Literal["GREEN", "YELLOW", "RED"]
+    age_band_size: int = Field(default=10, ge=1, le=50)
+    postcode_prefix_len: int = Field(default=2, ge=1, le=10)
     epsilon: float = Field(default=1.0, gt=0.0)
     override_reason: str | None = None
 
@@ -127,7 +126,7 @@ def _linkage_stats(
         low = (ages // age_band_size) * age_band_size
         high = low + age_band_size - 1
         work["age"] = [
-            f"{int(a)}-{int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
+            f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
             for a, b in zip(low, high)
         ]
     if postcode_prefix_len and "postcode" in work.columns:
@@ -379,14 +378,90 @@ def preview_and_linkage(
 def export_package(
     payload: ExportRequest, current_user: dict = WizardAuthDep
 ) -> Response:
-    if payload.traffic_light == "RED":
-        raise HTTPException(
-            status_code=409,
-            detail="Export locked: dataset is flagged RED (High Re-identification Risk).",
+    df = _records_to_df(payload.dataset_label)
+
+    # 1. Server-side k-anonymity & l-diversity evaluation
+    work = df.copy()
+    valid_qis = [c for c in payload.quasi_identifiers if c in work.columns]
+    if "age" in valid_qis:
+        ages = pd.to_numeric(work["age"], errors="coerce")
+        low = (ages // payload.age_band_size) * payload.age_band_size
+        high = low + payload.age_band_size - 1
+        work["age"] = [
+            f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
+            for a, b in zip(low, high)
+        ]
+    if "postcode" in valid_qis:
+        work["postcode"] = [
+            (
+                str(v).strip()[: payload.postcode_prefix_len]
+                if pd.notna(v) and str(v).strip() != ""
+                else "UNKNOWN"
+            )
+            for v in work["postcode"]
+        ]
+
+    if not valid_qis or work.empty:
+        min_k = len(work)
+        min_l = (
+            int(work[payload.sensitive_column].nunique(dropna=True))
+            if payload.sensitive_column in work.columns and not work.empty
+            else 0
+        )
+    else:
+        grouped = work.groupby(valid_qis, dropna=False)
+        min_k = int(grouped.size().min())
+        min_l = (
+            int(
+                grouped[payload.sensitive_column]
+                .apply(lambda s: s.nunique(dropna=True))
+                .min()
+            )
+            if payload.sensitive_column in work.columns
+            else 1
         )
 
-    df = _records_to_df(payload.dataset_label)
-    csv_bytes = df.to_csv(index=False).encode("utf-8")
+    k_passed = min_k >= payload.k_value
+    l_passed = min_l >= payload.l_value
+
+    # 2. Server-side linkage risk
+    linkage = _linkage_stats(
+        df,
+        payload.quasi_identifiers,
+        age_band_size=payload.age_band_size,
+        postcode_prefix_len=payload.postcode_prefix_len,
+    )
+    linkage_match_rate = float(linkage["linkage_rate_pct"])
+    risk_score_pct = linkage_match_rate
+
+    # 3. Server-decided traffic light
+    if not k_passed or not l_passed or linkage_match_rate > 25.0:
+        traffic_light = "RED"
+    elif linkage_match_rate > 0.0:
+        traffic_light = "YELLOW"
+    else:
+        traffic_light = "GREEN"
+
+    if traffic_light == "RED":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Export locked: dataset is flagged RED "
+                f"(min_k={min_k}/{payload.k_value}, min_l={min_l}/{payload.l_value}, "
+                f"linkage_rate={linkage_match_rate}%)."
+            ),
+        )
+
+    if traffic_light == "YELLOW" and not (payload.override_reason or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Dataset is flagged YELLOW ({linkage_match_rate}% linkage risk). "
+                "Provide a non-empty override_reason to export."
+            ),
+        )
+
+    csv_bytes = work.to_csv(index=False).encode("utf-8")
     csv_sha256 = hashlib.sha256(csv_bytes).hexdigest()
     exported_at = datetime.now(timezone.utc).isoformat()
     exported_by = current_user["username"]
@@ -409,10 +484,13 @@ def export_package(
         "exported_by": exported_by,
         "exported_role": current_user["role"],
         "exported_at_utc": exported_at,
-        "k_passed": payload.k_passed,
-        "l_passed": payload.l_passed,
-        "risk_score_pct": payload.risk_score_pct,
-        "traffic_light": payload.traffic_light,
+        "min_k": min_k,
+        "min_l": min_l,
+        "k_passed": k_passed,
+        "l_passed": l_passed,
+        "risk_score_pct": risk_score_pct,
+        "linkage_match_rate": linkage_match_rate,
+        "traffic_light": traffic_light,
         "storage_mode": "in_memory_only",
         "dp_summary": dp_summary,
     }
@@ -424,8 +502,8 @@ def export_package(
         f"Recipient Purpose: {payload.purpose}",
         f"Exported By: {exported_by} ({current_user['role']})",
         f"Timestamp (UTC): {exported_at}",
-        f"Traffic-Light Status: {payload.traffic_light} ({payload.risk_score_pct}% risk)",
-        f"Checks Passed: k-anonymity={payload.k_passed}, l-diversity={payload.l_passed}",
+        f"Traffic-Light Status: {traffic_light} ({risk_score_pct}% risk)",
+        f"Checks Passed: k-anonymity={k_passed} (min_k={min_k}), l-diversity={l_passed} (min_l={min_l})",
         f"SHA-256 Digest: {csv_sha256}",
     ]
     if dp_summary is not None:
@@ -450,13 +528,16 @@ def export_package(
         epsilon_value=float(payload.epsilon),
         generalization_rules={
             "purpose": payload.purpose,
-            "k_passed": payload.k_passed,
-            "l_passed": payload.l_passed,
+            "quasi_identifiers": payload.quasi_identifiers,
+            "age_band_size": payload.age_band_size,
+            "postcode_prefix_len": payload.postcode_prefix_len,
+            "k_passed": k_passed,
+            "l_passed": l_passed,
         },
-        reid_risk_pctg=payload.risk_score_pct,
-        linkage_match_rate=payload.linkage_match_rate,
+        reid_risk_pctg=risk_score_pct,
+        linkage_match_rate=linkage_match_rate,
         dp_utility_note=dp_summary["engine"] if dp_summary else None,
-        status=payload.traffic_light.lower(),
+        status=traffic_light.lower(),
         recipient_name=payload.recipient_name,
         sha256_checksum=csv_sha256,
         override_reason=payload.override_reason,
