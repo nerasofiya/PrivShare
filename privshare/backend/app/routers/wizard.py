@@ -3,16 +3,15 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-import mysql.connector
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from app.core.db import get_db_connection
 from app.routers.auth import require_role
 from app.routers.upload import IN_MEMORY_DATASETS
 from app.services.dp_metrics import dp_diagnosis_counts_laplace
@@ -55,11 +54,16 @@ class PreviewRequest(BaseModel):
 class ExportRequest(BaseModel):
     dataset_label: str
     purpose: PurposeKey = "university_research"
+    recipient_name: str = "External Recipient"
+    k_value: int = Field(default=5, ge=1)
+    l_value: int = Field(default=2, ge=1)
     k_passed: bool
     l_passed: bool
     risk_score_pct: float
+    linkage_match_rate: float = 0.0
     traffic_light: Literal["GREEN", "YELLOW", "RED"]
     epsilon: float = Field(default=1.0, gt=0.0)
+    override_reason: str | None = None
 
 
 PRESET_BASE: dict[PurposeKey, dict[str, Any]] = {
@@ -92,7 +96,9 @@ PRESET_BASE: dict[PurposeKey, dict[str, Any]] = {
 
 def _records_to_df(dataset_label: str) -> pd.DataFrame:
     if dataset_label not in IN_MEMORY_DATASETS:
-        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_label}' not found in memory.")
+        raise HTTPException(
+            status_code=404, detail=f"Dataset '{dataset_label}' not found in memory."
+        )
     records = IN_MEMORY_DATASETS[dataset_label]
     if not isinstance(records, list):
         raise HTTPException(status_code=500, detail="Dataset store format mismatch.")
@@ -126,9 +132,11 @@ def _linkage_stats(
         ]
     if postcode_prefix_len and "postcode" in work.columns:
         work["postcode"] = [
-            str(v).strip()[:postcode_prefix_len]
-            if pd.notna(v) and str(v).strip() != ""
-            else "UNKNOWN"
+            (
+                str(v).strip()[:postcode_prefix_len]
+                if pd.notna(v) and str(v).strip() != ""
+                else "UNKNOWN"
+            )
             for v in work["postcode"]
         ]
 
@@ -182,49 +190,145 @@ def _build_simple_pdf(lines: list[str]) -> bytes:
         buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
 
     buf.write(
-        f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
     )
     return buf.getvalue()
 
 
-def _record_audit_log(
+def _record_audit_chain(
     dataset_label: str,
-    recipient: str,
+    file_type: str,
+    record_count: int,
     k_value: int,
-    sha256_hash: str,
-) -> None:
-    host = os.getenv("MYSQL_HOST", "127.0.0.1")
-    port = int(os.getenv("MYSQL_PORT", "3306"))
-    user = os.getenv("MYSQL_USER", "root")
-    password = os.getenv("MYSQL_PASSWORD", "")
-    database = os.getenv("MYSQL_DATABASE", "privshare")
+    l_value: int,
+    epsilon_value: float,
+    generalization_rules: dict[str, Any],
+    reid_risk_pctg: float,
+    linkage_match_rate: float,
+    dp_utility_note: str | None,
+    status: str,
+    recipient_name: str,
+    sha256_checksum: str,
+    override_reason: str | None = None,
+    user_id: int | None = None,
+) -> dict[str, Any] | None:
+    conn = None
+    cur = None
     try:
-        conn = mysql.connector.connect(
-            host=host,
-            port=port,
-            user=user,
-            password=password,
-            database=database,
-            connection_timeout=3,
-        )
-        cur = conn.cursor()
+        conn = get_db_connection()
+        cur = conn.cursor(dictionary=True)
+
+        # 1. Insert dataset metadata only (zero raw patient PII)
         cur.execute(
             """
-            INSERT INTO audit_logs (dataset_id, recipient, k_value, sha256_hash)
+            INSERT INTO Datasets (file_name, file_type, record_count, uploaded_by)
             VALUES (%s, %s, %s, %s)
             """,
-            (dataset_label, recipient, k_value, sha256_hash),
+            (dataset_label, file_type, record_count, user_id),
         )
+        dataset_id = cur.lastrowid
+
+        # 2. Insert anonymization policy
+        cur.execute(
+            """
+            INSERT INTO Anonymization_Policies
+                (dataset_id, k_value, l_value, epsilon_value, generalization_rules)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (
+                dataset_id,
+                k_value,
+                l_value,
+                epsilon_value,
+                json.dumps(generalization_rules),
+            ),
+        )
+        policy_id = cur.lastrowid
+
+        # 3. Insert risk assessment
+        cur.execute(
+            """
+            INSERT INTO Risk_Assessments
+                (policy_id, reid_risk_pctg, linkage_match_rate, dp_utility_note, status)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (
+                policy_id,
+                reid_risk_pctg,
+                linkage_match_rate,
+                dp_utility_note,
+                status.lower(),
+            ),
+        )
+        assessment_id = cur.lastrowid
+
+        # 4. Fetch previous log's entry_sha256 for hash chaining
+        cur.execute("SELECT entry_sha256 FROM Audit_Logs ORDER BY log_id DESC LIMIT 1")
+        last_row = cur.fetchone()
+        prev_log_sha256 = last_row["entry_sha256"] if last_row else None
+
+        # 5. Compute tamper-evident entry_sha256
+        chain_payload = "|".join(
+            [
+                str(prev_log_sha256 or "GENESIS"),
+                str(user_id or ""),
+                str(dataset_id),
+                str(assessment_id),
+                recipient_name,
+                sha256_checksum,
+                override_reason or "",
+            ]
+        )
+        entry_sha256 = hashlib.sha256(chain_payload.encode("utf-8")).hexdigest()
+
+        # 6. Insert Audit_Logs row
+        cur.execute(
+            """
+            INSERT INTO Audit_Logs
+                (user_id, dataset_id, assessment_id, recipient_name,
+                 sha256_checksum, override_reason, prev_log_sha256, entry_sha256)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                user_id,
+                dataset_id,
+                assessment_id,
+                recipient_name,
+                sha256_checksum,
+                override_reason,
+                prev_log_sha256,
+                entry_sha256,
+            ),
+        )
+        log_id = cur.lastrowid
         conn.commit()
-        cur.close()
-        conn.close()
-    except Exception:
-        # Keep export non-blocking if DB is offline during quick local demos
-        pass
+        return {
+            "log_id": log_id,
+            "dataset_id": dataset_id,
+            "policy_id": policy_id,
+            "assessment_id": assessment_id,
+            "prev_log_sha256": prev_log_sha256,
+            "entry_sha256": entry_sha256,
+        }
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        raise HTTPException(
+            status_code=500, detail=f"Failed to record audit log: {exc}"
+        ) from exc
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
 
 
 @router.post("/presets", response_model=PresetResponse)
-def resolve_preset(payload: PresetRequest, _user: dict = WizardAuthDep) -> PresetResponse:
+def resolve_preset(
+    payload: PresetRequest, _user: dict = WizardAuthDep
+) -> PresetResponse:
     base = PRESET_BASE[payload.purpose]
     k_val = max(2, round(base["k"] * (0.7 + 0.6 * payload.strictness)))
     l_val = max(1, round(base["l"] * (0.75 + 0.5 * payload.strictness)))
@@ -249,7 +353,9 @@ def resolve_preset(payload: PresetRequest, _user: dict = WizardAuthDep) -> Prese
 
 
 @router.post("/preview-and-linkage")
-def preview_and_linkage(payload: PreviewRequest, _user: dict = WizardAuthDep) -> dict[str, Any]:
+def preview_and_linkage(
+    payload: PreviewRequest, _user: dict = WizardAuthDep
+) -> dict[str, Any]:
     raw_df = _records_to_df(payload.raw_dataset_label)
     masked_df = _records_to_df(payload.masked_dataset_label)
 
@@ -270,7 +376,9 @@ def preview_and_linkage(payload: PreviewRequest, _user: dict = WizardAuthDep) ->
 
 
 @router.post("/export-package")
-def export_package(payload: ExportRequest, current_user: dict = WizardAuthDep) -> Response:
+def export_package(
+    payload: ExportRequest, current_user: dict = WizardAuthDep
+) -> Response:
     if payload.traffic_light == "RED":
         raise HTTPException(
             status_code=409,
@@ -333,11 +441,26 @@ def export_package(payload: ExportRequest, current_user: dict = WizardAuthDep) -
         zf.writestr("compliance_summary.pdf", pdf_bytes)
         zf.writestr("receipt.json", json.dumps(receipt, indent=2))
 
-    _record_audit_log(
+    _record_audit_chain(
         dataset_label=payload.dataset_label,
-        recipient=f"{payload.purpose}:{exported_by}",
-        k_value=1 if payload.k_passed else 0,
-        sha256_hash=csv_sha256,
+        file_type="csv",
+        record_count=len(df),
+        k_value=payload.k_value,
+        l_value=payload.l_value,
+        epsilon_value=float(payload.epsilon),
+        generalization_rules={
+            "purpose": payload.purpose,
+            "k_passed": payload.k_passed,
+            "l_passed": payload.l_passed,
+        },
+        reid_risk_pctg=payload.risk_score_pct,
+        linkage_match_rate=payload.linkage_match_rate,
+        dp_utility_note=dp_summary["engine"] if dp_summary else None,
+        status=payload.traffic_light.lower(),
+        recipient_name=payload.recipient_name,
+        sha256_checksum=csv_sha256,
+        override_reason=payload.override_reason,
+        user_id=current_user.get("user_id"),  # stays None until auth.py queries MySQL
     )
 
     return Response(

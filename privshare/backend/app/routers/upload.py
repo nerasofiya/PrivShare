@@ -8,6 +8,9 @@ from typing import Any
 
 import pandas as pd
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from presidio_analyzer import AnalyzerEngine
+from presidio_anonymizer import AnonymizerEngine
+from presidio_anonymizer.entities import OperatorConfig
 from pydantic import BaseModel, Field
 
 from app.routers.auth import require_role
@@ -19,6 +22,18 @@ IN_MEMORY_DATASETS: dict[str, list[dict[str, Any]]] = {}
 
 NRIC_RE = re.compile(r"\b\d{6}-\d{2}-\d{4}\b")
 PHONE_RE = re.compile(r"\b(?:\+?6?01\d[-.\s]?\d{7,8})\b")
+
+# Initialize Presidio once at module load
+_presidio_analyzer = AnalyzerEngine()
+_presidio_anonymizer = AnonymizerEngine()
+
+PRESIDIO_ENTITIES = ["PERSON", "EMAIL_ADDRESS", "LOCATION", "DATE_TIME"]
+PRESIDIO_OPERATORS = {
+    "PERSON": OperatorConfig("replace", {"new_value": "[NAME_MASKED]"}),
+    "EMAIL_ADDRESS": OperatorConfig("replace", {"new_value": "[EMAIL_MASKED]"}),
+    "LOCATION": OperatorConfig("replace", {"new_value": "[LOCATION_MASKED]"}),
+    "DATE_TIME": OperatorConfig("replace", {"new_value": "[DATE_MASKED]"}),
+}
 
 
 class MaskRequest(BaseModel):
@@ -36,11 +51,38 @@ class KLMetricsRequest(BaseModel):
 
 def _guess_role(col: str) -> str:
     low = col.lower()
-    if any(k in low for k in ("nric", "mykad", "ic_no", "name", "patient_id", "email", "phone")):
+    if any(
+        k in low
+        for k in ("nric", "mykad", "ic_no", "name", "patient_id", "email", "phone")
+    ):
         return "direct_identifier"
-    if any(k in low for k in ("age", "postcode", "zip", "gender", "sex", "state", "district")):
+    if any(
+        k in low
+        for k in ("age", "postcode", "zip", "gender", "sex", "state", "district")
+    ):
         return "quasi_identifier"
     return "sensitive_or_safe"
+
+
+def _redact_freetext_with_presidio(text: str) -> str:
+    # Skip short structured values (codes, ages, postcodes, gender)
+    if not text or len(text.split()) < 3:
+        return text
+
+    results = _presidio_analyzer.analyze(
+        text=text,
+        entities=PRESIDIO_ENTITIES,
+        language="en",
+    )
+    if not results:
+        return text
+
+    anonymized = _presidio_anonymizer.anonymize(
+        text=text,
+        analyzer_results=results,
+        operators=PRESIDIO_OPERATORS,
+    )
+    return anonymized.text
 
 
 def _mask_cell(value: Any, action: str) -> Any:
@@ -53,6 +95,7 @@ def _mask_cell(value: Any, action: str) -> Any:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
     text = NRIC_RE.sub("[NRIC_MASKED]", text)
     text = PHONE_RE.sub("[PHONE_MASKED]", text)
+    text = _redact_freetext_with_presidio(text)
     return text
 
 
@@ -71,7 +114,9 @@ async def upload_memory(
         else:
             df = pd.read_csv(io.BytesIO(raw))
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to parse file: {exc}") from exc
+        raise HTTPException(
+            status_code=400, detail=f"Failed to parse file: {exc}"
+        ) from exc
 
     records = df.fillna("").to_dict(orient="records")
     IN_MEMORY_DATASETS[dataset_label] = records
@@ -86,9 +131,13 @@ async def upload_memory(
 def profile_dataset(dataset_label: str, _user: dict = UploadAuthDep) -> dict[str, Any]:
     records = IN_MEMORY_DATASETS.get(dataset_label)
     if records is None:
-        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_label}' not found.")
+        raise HTTPException(
+            status_code=404, detail=f"Dataset '{dataset_label}' not found."
+        )
     df = pd.DataFrame(records)
-    columns = [{"column": col, "suggested_role": _guess_role(col)} for col in df.columns]
+    columns = [
+        {"column": col, "suggested_role": _guess_role(col)} for col in df.columns
+    ]
     return {"dataset_label": dataset_label, "columns": columns}
 
 
@@ -100,7 +149,9 @@ def mask_dataset(
 ) -> dict[str, Any]:
     records = IN_MEMORY_DATASETS.get(dataset_label)
     if records is None:
-        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_label}' not found.")
+        raise HTTPException(
+            status_code=404, detail=f"Dataset '{dataset_label}' not found."
+        )
 
     df = pd.DataFrame(records).copy()
     overrides = payload.action_overrides or {}
@@ -135,7 +186,9 @@ def kl_metrics(
 ) -> dict[str, Any]:
     records = IN_MEMORY_DATASETS.get(dataset_label)
     if records is None:
-        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_label}' not found.")
+        raise HTTPException(
+            status_code=404, detail=f"Dataset '{dataset_label}' not found."
+        )
 
     df = pd.DataFrame(records)
     if df.empty:
@@ -158,9 +211,11 @@ def kl_metrics(
         ]
     if "postcode" in qis:
         work["postcode"] = [
-            str(v).strip()[: payload.postcode_prefix_len]
-            if pd.notna(v) and str(v).strip() != ""
-            else "UNKNOWN"
+            (
+                str(v).strip()[: payload.postcode_prefix_len]
+                if pd.notna(v) and str(v).strip() != ""
+                else "UNKNOWN"
+            )
             for v in work["postcode"]
         ]
 

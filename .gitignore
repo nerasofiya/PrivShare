@@ -1,23 +1,27 @@
 # Virtual environments & caches
-backend/.venv/
-backend/.venv-ibm-dp/
-frontend/node_modules/
-frontend/dist/
+.venv/
+privshare/backend/.venv/
+privshare/backend/.venv-ibm-dp/
+privshare/frontend/node_modules/
+privshare/frontend/dist/
 __pycache__/
 *.py[cod]
 *.log
 
 # Secrets & local DB
 .env
-backend/.env
+privshare/.env
+privshare/backend/.env
 *.sqlite3
 
 # All datasets & exports (keep only generator scripts)
 data/
+privshare/data/
 *.csv
 *.xlsx
 *.xls
 *.parquet
-!data/synthetic/.gitkeep
+!privshare/data/synthetic/.gitkeep
 exports/
 *.zip
+!privshare/backend/datasets/*.csv
