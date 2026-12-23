@@ -332,8 +332,18 @@ def resolve_preset(
     k_val = max(2, round(base["k"] * (0.7 + 0.6 * payload.strictness)))
     l_val = max(1, round(base["l"] * (0.75 + 0.5 * payload.strictness)))
     epsilon_val = round(max(0.1, base["epsilon"] * (1.6 - 1.1 * payload.strictness)), 2)
-    age_band = 10 if payload.strictness >= 0.75 else base["age_band"]
-    postcode_prefix = 2 if payload.strictness >= 0.75 else base["postcode_prefix"]
+
+    if payload.strictness >= 0.9:
+        age_band = 20
+        postcode_prefix = 1
+    elif payload.strictness >= 0.75:
+        age_band = 10
+        postcode_prefix = 2
+    else:
+        age_band = base["age_band"]
+        postcode_prefix = base["postcode_prefix"]
+    # age_band = 10 if payload.strictness >= 0.75 else base["age_band"]
+    # postcode_prefix = 2 if payload.strictness >= 0.75 else base["postcode_prefix"]
 
     return PresetResponse(
         purpose=payload.purpose,
@@ -358,6 +368,25 @@ def preview_and_linkage(
     raw_df = _records_to_df(payload.raw_dataset_label)
     masked_df = _records_to_df(payload.masked_dataset_label)
 
+    after_preview_df = masked_df.head(payload.limit).copy()
+    if payload.age_band_size and "age" in after_preview_df.columns:
+        ages = pd.to_numeric(after_preview_df["age"], errors="coerce")
+        low = (ages // payload.age_band_size) * payload.age_band_size
+        high = low + payload.age_band_size - 1
+        after_preview_df["age"] = [
+            f"{int(a)} to {int(b)}" if pd.notna(a) and pd.notna(b) else "UNKNOWN"
+            for a, b in zip(low, high)
+        ]
+    if payload.postcode_prefix_len and "postcode" in after_preview_df.columns:
+        after_preview_df["postcode"] = [
+            (
+                str(v).strip()[: payload.postcode_prefix_len]
+                if pd.notna(v) and str(v).strip() != ""
+                else "UNKNOWN"
+            )
+            for v in after_preview_df["postcode"]
+        ]
+
     return {
         "before_linkage": _linkage_stats(raw_df, payload.quasi_identifiers),
         "after_linkage": _linkage_stats(
@@ -369,7 +398,7 @@ def preview_and_linkage(
         "preview": {
             "row_limit": payload.limit,
             "before": raw_df.head(payload.limit).fillna("").to_dict(orient="records"),
-            "after": masked_df.head(payload.limit).fillna("").to_dict(orient="records"),
+            "after": after_preview_df.fillna("").to_dict(orient="records"),
         },
     }
 
@@ -401,6 +430,13 @@ def export_package(
             for v in work["postcode"]
         ]
 
+    # --- Suppress outlier rows where group size < k_value ---
+    if valid_qis and not work.empty:
+        group_sizes = work.groupby(valid_qis, dropna=False)[valid_qis[0]].transform(
+            "size"
+        )
+        work = work[group_sizes >= payload.k_value].copy()
+
     if not valid_qis or work.empty:
         min_k = len(work)
         min_l = (
@@ -426,21 +462,28 @@ def export_package(
 
     # 2. Server-side linkage risk
     linkage = _linkage_stats(
-        df,
+        work,
         payload.quasi_identifiers,
-        age_band_size=payload.age_band_size,
-        postcode_prefix_len=payload.postcode_prefix_len,
+        age_band_size=None,
+        postcode_prefix_len=None,
     )
     linkage_match_rate = float(linkage["linkage_rate_pct"])
     risk_score_pct = linkage_match_rate
 
     # 3. Server-decided traffic light
-    if not k_passed or not l_passed or linkage_match_rate > 25.0:
+    if linkage_match_rate > 25.0:
         traffic_light = "RED"
-    elif linkage_match_rate > 0.0:
+    elif not k_passed or not l_passed or linkage_match_rate > 0.0:
         traffic_light = "YELLOW"
     else:
         traffic_light = "GREEN"
+
+    # if not k_passed or not l_passed or linkage_match_rate > 25.0:
+    #     traffic_light = "RED"
+    # elif linkage_match_rate > 0.0:
+    #     traffic_light = "YELLOW"
+    # else:
+    #     traffic_light = "GREEN"
 
     if traffic_light == "RED":
         raise HTTPException(
