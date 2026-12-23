@@ -34,7 +34,7 @@ function computeTrafficLight(klResult, linkageAfter) {
   if (kOk && lOk && linkageRate < 5) {
     return { status: "GREEN", label: "Safe to Share", riskPct: linkageRate };
   }
-  if (lOk && linkageRate < 35) {
+  if (linkageRate < 35) {
     return { status: "YELLOW", label: "Needs Review", riskPct: linkageRate };
   }
   return {
@@ -143,7 +143,7 @@ export default function PrivShareWizard() {
       const overrides = {};
       for (const col of profileCols) {
         if (col.suggested_role === "direct_identifier") {
-          overrides[col.column] = col.column === "nric" ? "hash" : "drop";
+          overrides[col.column] = "drop";
         }
       }
       const masked = await apiJson(
@@ -201,6 +201,22 @@ export default function PrivShareWizard() {
 
   async function handleExportPackage() {
     if (trafficLight.status === "RED") return;
+
+    // wizard.py requires a non-empty override_reason when traffic_light is YELLOW
+    let overrideReason = null;
+    if (trafficLight.status === "YELLOW") {
+      const entered = window.prompt(
+        `Dataset is YELLOW (${trafficLight.riskPct}% linkage risk). Enter an override reason to export:`,
+      );
+      if (!entered || !entered.trim()) {
+        setError(
+          "Export cancelled: an override reason is required for YELLOW status.",
+        );
+        return;
+      }
+      overrideReason = entered.trim();
+    }
+
     setBusy(true);
     setError("");
     try {
@@ -212,11 +228,15 @@ export default function PrivShareWizard() {
         body: JSON.stringify({
           dataset_label: maskedLabel,
           purpose,
-          k_passed: Boolean(klResult?.passes_k_anonymity),
-          l_passed: Boolean(klResult?.passes_l_diversity),
-          risk_score_pct: trafficLight.riskPct,
-          traffic_light: trafficLight.status,
+          recipient_name: preset?.label || "External Recipient",
+          quasi_identifiers: ["age", "postcode"],
+          sensitive_column: "diagnosis_code",
+          k_value: preset?.k_threshold ?? 5,
+          l_value: preset?.l_threshold ?? 2,
+          age_band_size: preset?.age_band_size ?? 10,
+          postcode_prefix_len: preset?.postcode_prefix_len ?? 2,
           epsilon: preset?.epsilon ?? 1.0,
+          override_reason: overrideReason,
         }),
       });
       if (!res.ok) {
